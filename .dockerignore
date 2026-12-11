@@ -1,0 +1,24 @@
+# 构建上下文排除项：这些内容要么由容器内生成，要么属于本机私有数据
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本机数据库（业务数据走 MySQL 容器，镜像里不要带 sqlite 文件）
+db.sqlite3
+identifier.sqlite
+
+# 本地环境与工具产物
+.env
+.venv/
+venv/
+.git/
+.gitignore
+.workbuddy/
+.idea/
+.vscode/
+
+# 运行期产物
+staticfiles/
+media/
+*.log
+celerybeat-schedule*

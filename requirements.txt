@@ -1,0 +1,19 @@
+Django==5.2.20
+djangorestframework==3.18.3
+
+# 敏感字段加密（凭证密码 / 轮换密码快照）
+cryptography>=42.0
+
+# 周期任务：密码轮换、每日统计、主动探测
+celery[redis]>=5.4,<5.7
+redis>=5.0
+# 任务监控（docker compose --profile monitor 时使用）
+flower>=2.0
+
+# MySQL 驱动：PyMySQL 为纯 Python 实现，slim 镜像里不需要 gcc 编译 mysqlclient
+PyMySQL>=1.1
+# PostgreSQL 驱动（真改密适配层）：二进制 wheel，不需要编译
+psycopg2-binary>=2.9
+
+# 容器内 WSGI 服务器
+gunicorn>=22.0

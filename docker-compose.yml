@@ -1,0 +1,408 @@
+# =============================================================================
+# 数据库实例管理系统 —— 全栈编排
+#
+# 拓扑（共 13 个服务）：
+#   mysql-main      业务库（承接原 SQLite 的 15 张表）        3307
+#   mysql-order-1/2 演示实例：订单库主/从（MySQL 8.0）        3311 / 3312
+#   mysql-pay-1     演示实例：支付库主                      3313
+#   mysql-test-1    演示实例：测试库                        3321
+#   pg-report-1/2   演示实例：报表库主/从（PostgreSQL 16）   5433 / 5434
+#   pg-test-1       演示实例：报表测试库                    5435
+#   redis           Celery broker + result backend          6380
+#   web             Django + gunicorn                       8000
+#   worker          Celery worker（default + probe 两个队列）
+#   beat            Celery beat（6 条周期任务）
+#   flower          任务监控（可选，--profile monitor）
+#
+# 关于 192.168.56.101/24：
+#   HOST_IP 用于端口发布，默认 192.168.56.101，对应「docker 宿主机就是
+#   192.168.56.101 这台机器（如 VirtualBox 里的 Ubuntu VM）」的形态。
+#   如果 docker 直接跑在 Windows 本机上，本机的 192.168.56.x 是 VirtualBox
+#   虚拟网卡（通常为 .1，并没有 .101），此时在 .env 里把 HOST_IP 改成 0.0.0.0，
+#   并把 DEMO_DB_HOST 改成 192.168.56.1 —— 详见 docs/docker.md。
+#
+# 容器间不要用 192.168.56.0/24 建网：宿主机的虚拟网卡已占用该网段，
+# docker network 会与之冲突。内部通信用独立的 172.28.0.0/16，对外靠端口发布。
+# =============================================================================
+name: ops-sql-exporter
+
+x-app-env: &app-env
+  DJANGO_SETTINGS_MODULE: ops_sql_instance.settings
+  PYTHONUNBUFFERED: "1"
+  # --- 密钥：留空时开发环境自动生成到 /app/.dev/secrets.json（卷持久化）；
+  #     生产环境必须显式提供，且 DJANGO_DEBUG=0 ---
+  DJANGO_DEBUG: ${DJANGO_DEBUG:-1}
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-}
+  FIELD_ENCRYPTION_KEY: ${FIELD_ENCRYPTION_KEY:-}
+  LEGACY_SECRET_KEY: ${LEGACY_SECRET_KEY:-}
+  # --- 业务库：MySQL 承接原 SQLite 数据 ---
+  DB_ENGINE: mysql
+  MYSQL_HOST: mysql-main
+  MYSQL_PORT: "3306"
+  MYSQL_DATABASE: ${MYSQL_DATABASE:-ops_sql}
+  MYSQL_USER: ${MYSQL_USER:-ops}
+  MYSQL_PASSWORD: ${MYSQL_PASSWORD:-ops@123456}
+  # --- Celery ---
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/1
+  # --- 站点与安全 ---
+  TIME_ZONE: Asia/Shanghai
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-192.168.56.101,localhost,127.0.0.1,web}
+  # 慢请求阈值(ms)：>= 该值记 is_slow=True
+  SLOW_REQUEST_THRESHOLD_MS: ${SLOW_REQUEST_THRESHOLD_MS:-500}
+  # --- 真实改密：管理员凭据留空时从实例加密字段读取；这里是全局兜底 ---
+  ROTATE_ADMIN_USER: ${ROTATE_ADMIN_USER:-}
+  ROTATE_ADMIN_PASSWORD: ${ROTATE_ADMIN_PASSWORD:-}
+  ROTATE_WAIT_DUAL_CONFIRM: ${ROTATE_WAIT_DUAL_CONFIRM:-0}
+  ROTATE_SWITCH_TIMEOUT_MINUTES: ${ROTATE_SWITCH_TIMEOUT_MINUTES:-30}
+  ROTATION_SCAN_LIMIT: ${ROTATION_SCAN_LIMIT:-100}
+  ROTATE_JITTER_WINDOW_MINUTES: ${ROTATE_JITTER_WINDOW_MINUTES:-120}
+  ROTATE_HASH_SCAN_CAP: ${ROTATE_HASH_SCAN_CAP:-5000}
+  ROTATE_MAX_CONCURRENT: ${ROTATE_MAX_CONCURRENT:-10}
+  ROTATE_SEMAPHORE_TTL: ${ROTATE_SEMAPHORE_TTL:-300}
+  ROTATE_SEMAPHORE_WAIT: ${ROTATE_SEMAPHORE_WAIT:-0}
+  ROTATE_HEALTH_MAX_CONN_PCT: ${ROTATE_HEALTH_MAX_CONN_PCT:-80}
+  ROTATE_HEALTH_MAX_RUNNING: ${ROTATE_HEALTH_MAX_RUNNING:-0}
+  ROTATE_DUAL_RETAIN_HOURS: ${ROTATE_DUAL_RETAIN_HOURS:-12}
+  ROTATE_WEBHOOK_URL: ${ROTATE_WEBHOOK_URL:-}
+  ROTATE_WEBHOOK_TOKEN: ${ROTATE_WEBHOOK_TOKEN:-}
+  ROTATE_WEBHOOK_TIMEOUT: ${ROTATE_WEBHOOK_TIMEOUT:-5}
+  ROTATE_WEBHOOK_RETRIES: ${ROTATE_WEBHOOK_RETRIES:-2}
+  # --- 演示数据中的实例地址（探测目标）---
+  DEMO_DB_HOST: ${DEMO_DB_HOST:-192.168.56.101}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-healthcheck-defaults: &hc-defaults
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 40s
+
+services:
+  # ===========================================================================
+  # 业务库：原 SQLite 数据已迁入，当前唯一数据源
+  # ===========================================================================
+  mysql-main:
+    image: mysql:8.0
+    container_name: ops-mysql-main
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --max_connections=300
+      - --innodb-buffer-pool-size=256M
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root@123456}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-ops_sql}
+      MYSQL_USER: ${MYSQL_USER:-ops}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-ops@123456}
+      TZ: Asia/Shanghai
+    ports:
+      - "${HOST_IP:-192.168.56.101}:3307:3306"
+    volumes:
+      - mysql-main-data:/var/lib/mysql
+    healthcheck:
+      <<: *hc-defaults
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  # ===========================================================================
+  # 演示实例：MySQL 主从 + 支付库 + 测试库（被系统探测的对象，不存业务表）
+  # ===========================================================================
+  mysql-order-1:
+    image: mysql:8.0
+    container_name: ops-demo-mysql-order-1
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--server-id=101"]
+    environment: &demo-mysql-env
+      MYSQL_ROOT_PASSWORD: ${DEMO_DB_ROOT_PASSWORD:-demo@123456}
+      MYSQL_DATABASE: demo
+      MYSQL_USER: demo
+      MYSQL_PASSWORD: ${DEMO_DB_PASSWORD:-demo@123456}
+      TZ: Asia/Shanghai
+    ports:
+      - "${HOST_IP:-192.168.56.101}:3311:3306"
+    volumes:
+      - mysql-order-1-data:/var/lib/mysql
+    healthcheck:
+      <<: *hc-defaults
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  mysql-order-2:
+    image: mysql:8.0
+    container_name: ops-demo-mysql-order-2
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--server-id=102"]
+    environment: *demo-mysql-env
+    ports:
+      - "${HOST_IP:-192.168.56.101}:3312:3306"
+    volumes:
+      - mysql-order-2-data:/var/lib/mysql
+    healthcheck:
+      <<: *hc-defaults
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  mysql-pay-1:
+    image: mysql:8.0
+    container_name: ops-demo-mysql-pay-1
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--server-id=103"]
+    environment: *demo-mysql-env
+    ports:
+      - "${HOST_IP:-192.168.56.101}:3313:3306"
+    volumes:
+      - mysql-pay-1-data:/var/lib/mysql
+    healthcheck:
+      <<: *hc-defaults
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  mysql-test-1:
+    image: mysql:8.0
+    container_name: ops-demo-mysql-test-1
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--server-id=104"]
+    environment: *demo-mysql-env
+    ports:
+      - "${HOST_IP:-192.168.56.101}:3321:3306"
+    volumes:
+      - mysql-test-1-data:/var/lib/mysql
+    healthcheck:
+      <<: *hc-defaults
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  # ===========================================================================
+  # 演示实例：PostgreSQL 主从 + 测试库
+  # ===========================================================================
+  pg-report-1:
+    image: postgres:16-alpine
+    container_name: ops-demo-pg-report-1
+    environment: &demo-pg-env
+      POSTGRES_DB: demo
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: ${DEMO_DB_PASSWORD:-demo@123456}
+      TZ: Asia/Shanghai
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "${HOST_IP:-192.168.56.101}:5433:5432"
+    volumes:
+      - pg-report-1-data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *hc-defaults
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo"]
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  pg-report-2:
+    image: postgres:16-alpine
+    container_name: ops-demo-pg-report-2
+    environment: *demo-pg-env
+    ports:
+      - "${HOST_IP:-192.168.56.101}:5434:5432"
+    volumes:
+      - pg-report-2-data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *hc-defaults
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo"]
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  pg-test-1:
+    image: postgres:16-alpine
+    container_name: ops-demo-pg-test-1
+    environment: *demo-pg-env
+    ports:
+      - "${HOST_IP:-192.168.56.101}:5435:5432"
+    volumes:
+      - pg-test-1-data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *hc-defaults
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo"]
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  # ===========================================================================
+  # Redis：Celery broker（db0）+ result backend（db1）
+  # ===========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: ops-redis
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "${HOST_IP:-192.168.56.101}:6380:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  # ===========================================================================
+  # Web：迁移 + gunicorn
+  # ===========================================================================
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ops-sql-exporter:latest
+    container_name: ops-web
+    environment:
+      <<: *app-env
+      MIGRATE: "1"          # 只有 web 负责迁移，worker/beat 不并发迁移
+    ports:
+      - "${HOST_IP:-192.168.56.101}:8000:8000"
+    depends_on:
+      mysql-main:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/admin/login/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 60s
+    volumes:
+      - app-secrets:/app/.dev
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  # ===========================================================================
+  # Celery worker：default（轮换/统计）+ probe（探测）两个队列
+  # 探测是慢 I/O，与轮换/统计分队列，避免相互饿死
+  # ===========================================================================
+  worker:
+    image: ops-sql-exporter:latest
+    container_name: ops-celery-worker
+    command: >
+      celery -A ops_sql_instance worker
+      -l info
+      -Q default,probe
+      -c ${WORKER_CONCURRENCY:-2}
+      --max-tasks-per-child=200
+      -n worker@%h
+    environment: *app-env
+    volumes:
+      - app-secrets:/app/.dev
+    depends_on:
+      mysql-main:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A ops_sql_instance inspect ping -d worker@$$HOSTNAME 2>/dev/null | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  # ===========================================================================
+  # Celery beat：6 条周期任务
+  #   每分钟扫到期凭证 / 每天 00:00 统计 / 每 5 分钟主动探测
+  #   每 10 分钟收尾超时轮换 / 每 10 分钟回收旧口令 / 每天 08:00 轮换覆盖巡检
+  # ===========================================================================
+  beat:
+    image: ops-sql-exporter:latest
+    container_name: ops-celery-beat
+    # beat 的调度状态文件必须落在持久卷里，否则容器重建会丢「上次跑没跑」
+    command: >
+      celery -A ops_sql_instance beat
+      -l info
+      --schedule=/var/lib/celery/beat/celerybeat-schedule
+      --pidfile=
+    environment: *app-env
+    volumes:
+      - app-secrets:/app/.dev
+      - celery-beat-state:/var/lib/celery/beat
+    depends_on:
+      mysql-main:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+  # ===========================================================================
+  # Flower：任务监控（可选）
+  #   启动：docker compose --profile monitor up -d
+  # ===========================================================================
+  flower:
+    image: ops-sql-exporter:latest
+    container_name: ops-celery-flower
+    profiles: ["monitor"]
+    command: >
+      celery -A ops_sql_instance flower
+      --port=5555
+      --basic_auth=${FLOWER_USER:-admin}:${FLOWER_PASSWORD:-flower123}
+    environment: *app-env
+    ports:
+      - "${HOST_IP:-192.168.56.101}:5555:5555"
+    depends_on:
+      redis:
+        condition: service_healthy
+      worker:
+        condition: service_started
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ops_net
+
+volumes:
+  mysql-main-data:
+  mysql-order-1-data:
+  mysql-order-2-data:
+  mysql-pay-1-data:
+  mysql-test-1-data:
+  pg-report-1-data:
+  pg-report-2-data:
+  pg-test-1-data:
+  redis-data:
+  app-secrets:
+  celery-beat-state:
+
+networks:
+  ops_net:
+    name: ops_net
+    driver: bridge
+    ipam:
+      config:
+        # 不用 192.168.56.0/24：宿主机虚拟网卡已占用，会冲突
+        - subnet: ${DOCKER_SUBNET:-172.28.0.0/16}
